@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { isAdminAuthenticated } from "@/lib/admin-auth";
+import { getAdminSession, isAdminAuthenticated } from "@/lib/admin-auth";
 import {
   createAffiliate,
-  findActiveAffiliateById,
   listAllSheetData,
+  toPublicAffiliate,
+  updateAffiliatePassword,
   updateAffiliateStatus,
   type AffiliateStatus,
 } from "@/lib/google-sheets";
@@ -15,25 +16,7 @@ const ALLOWED_AFFILIATE_STATUSES: ReadonlySet<AffiliateStatus> = new Set([
   "Inactive",
 ]);
 
-export async function GET(request: NextRequest) {
-  const ref = request.nextUrl.searchParams.get("ref")?.trim();
-
-  if (ref) {
-    try {
-      const affiliate = await findActiveAffiliateById(ref);
-      if (!affiliate) {
-        return NextResponse.json({ found: false });
-      }
-      return NextResponse.json({
-        found: true,
-        affiliateId: affiliate.affiliateId,
-        name: affiliate.name,
-      });
-    } catch {
-      return NextResponse.json({ found: false });
-    }
-  }
-
+export async function GET() {
   const authenticated = await isAdminAuthenticated();
   if (!authenticated) {
     return NextResponse.json({ error: "Akses tidak dibenarkan." }, { status: 401 });
@@ -41,7 +24,9 @@ export async function GET(request: NextRequest) {
 
   try {
     const data = await listAllSheetData();
-    return NextResponse.json({ affiliates: data.affiliates });
+    return NextResponse.json({
+      affiliates: data.affiliates.map(toPublicAffiliate),
+    });
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Gagal membaca senarai affiliate.";
@@ -50,9 +35,15 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const authenticated = await isAdminAuthenticated();
-  if (!authenticated) {
+  const session = await getAdminSession();
+  if (!session) {
     return NextResponse.json({ error: "Akses tidak dibenarkan." }, { status: 401 });
+  }
+  if (session.role !== "admin") {
+    return NextResponse.json(
+      { error: "Hanya Admin Utama dibenarkan mendaftar affiliate secara manual." },
+      { status: 403 }
+    );
   }
 
   let body: {
@@ -60,6 +51,7 @@ export async function POST(request: NextRequest) {
     name?: unknown;
     email?: unknown;
     phone?: unknown;
+    password?: unknown;
   };
   try {
     body = (await request.json()) as {
@@ -67,6 +59,7 @@ export async function POST(request: NextRequest) {
       name?: unknown;
       email?: unknown;
       phone?: unknown;
+      password?: unknown;
     };
   } catch {
     return NextResponse.json(
@@ -80,6 +73,7 @@ export async function POST(request: NextRequest) {
   const phone = typeof body.phone === "string" ? body.phone.trim() : "";
   const affiliateId =
     typeof body.affiliateId === "string" ? body.affiliateId.trim() : "";
+  const password = typeof body.password === "string" ? body.password.trim() : "";
 
   if (!name || !phone) {
     return NextResponse.json(
@@ -102,14 +96,25 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  if (password && password.length < 4) {
+    return NextResponse.json(
+      { error: "Kata laluan mestilah sekurang-kurangnya 4 aksara." },
+      { status: 400 }
+    );
+  }
+
   try {
-    const affiliate = await createAffiliate({
+    const { affiliate, initialPassword } = await createAffiliate({
       affiliateId: affiliateId || undefined,
       name,
       email: email || undefined,
       phone,
+      password: password || undefined,
     });
-    return NextResponse.json({ ok: true, affiliate }, { status: 201 });
+    return NextResponse.json(
+      { ok: true, affiliate: toPublicAffiliate(affiliate), initialPassword },
+      { status: 201 }
+    );
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Gagal mendaftar affiliate.";
@@ -130,14 +135,24 @@ export async function POST(request: NextRequest) {
 }
 
 export async function PATCH(request: NextRequest) {
-  const authenticated = await isAdminAuthenticated();
-  if (!authenticated) {
+  const session = await getAdminSession();
+  if (!session) {
     return NextResponse.json({ error: "Akses tidak dibenarkan." }, { status: 401 });
   }
+  if (session.role !== "admin") {
+    return NextResponse.json(
+      { error: "Hanya Admin Utama dibenarkan mengubah status atau kata laluan affiliate." },
+      { status: 403 }
+    );
+  }
 
-  let body: { rowNumber?: unknown; status?: unknown };
+  let body: { rowNumber?: unknown; status?: unknown; newPassword?: unknown };
   try {
-    body = (await request.json()) as { rowNumber?: unknown; status?: unknown };
+    body = (await request.json()) as {
+      rowNumber?: unknown;
+      status?: unknown;
+      newPassword?: unknown;
+    };
   } catch {
     return NextResponse.json(
       { error: "Format permintaan tidak sah." },
@@ -147,7 +162,6 @@ export async function PATCH(request: NextRequest) {
 
   const rowNumber =
     typeof body.rowNumber === "number" ? body.rowNumber : Number(body.rowNumber);
-  const status = typeof body.status === "string" ? body.status.trim() : "";
 
   if (!Number.isInteger(rowNumber) || rowNumber < 2) {
     return NextResponse.json(
@@ -156,6 +170,36 @@ export async function PATCH(request: NextRequest) {
     );
   }
 
+  if (typeof body.newPassword === "string" && body.newPassword.trim()) {
+    const pwd = body.newPassword.trim();
+    if (pwd.length < 4) {
+      return NextResponse.json(
+        { error: "Kata laluan baharu mestilah sekurang-kurangnya 4 aksara." },
+        { status: 400 }
+      );
+    }
+
+    try {
+      await updateAffiliatePassword(rowNumber, pwd);
+      return NextResponse.json({ ok: true, rowNumber, passwordUpdated: true });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Gagal menukar kata laluan affiliate.";
+      if (message === "APPS_SCRIPT_V5_REQUIRED") {
+        return NextResponse.json(
+          {
+            code: "APPS_SCRIPT_V5_REQUIRED",
+            error:
+              "Kod Google Apps Script anda perlu dikemas kini ke versi 5 (google-apps-script.gs) & deploy New version.",
+          },
+          { status: 409 }
+        );
+      }
+      return NextResponse.json({ error: message }, { status: 500 });
+    }
+  }
+
+  const status = typeof body.status === "string" ? body.status.trim() : "";
   if (!ALLOWED_AFFILIATE_STATUSES.has(status as AffiliateStatus)) {
     return NextResponse.json(
       { error: "Status tidak sah. Pilih Active atau Inactive." },

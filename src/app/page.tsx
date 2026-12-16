@@ -1,5 +1,13 @@
 import Image from "next/image";
+import PaymentFlowSection, {
+  type VerifiedAffiliateRef,
+} from "@/components/PaymentFlowSection";
 import RegistrationNav from "@/components/RegistrationNav";
+import { findActiveAffiliateById } from "@/lib/google-sheets";
+import { formatWhatsAppTarget } from "@/lib/packages";
+import { getActiveRefFromCookie } from "@/lib/referral-token";
+
+export const dynamic = "force-dynamic";
 
 const LANDING_IMAGES = [
   { src: "/1.png", width: 1366, height: 1013 },
@@ -14,7 +22,25 @@ const LANDING_IMAGES = [
   { src: "/10.png", width: 1366, height: 1874 },
 ] as const;
 
-export default function Home() {
+export default async function Home() {
+  let initialAffiliate: VerifiedAffiliateRef | null = null;
+
+  try {
+    const refId = await getActiveRefFromCookie();
+    if (refId) {
+      const affiliate = await findActiveAffiliateById(refId);
+      if (affiliate) {
+        initialAffiliate = {
+          affiliateId: affiliate.affiliateId,
+          name: affiliate.name,
+          whatsappNumber: formatWhatsAppTarget(affiliate.phone),
+        };
+      }
+    }
+  } catch {
+    initialAffiliate = null;
+  }
+
   return (
     <>
       <RegistrationNav />
@@ -31,6 +57,7 @@ export default function Home() {
             className="landing-image"
           />
         ))}
+        <PaymentFlowSection initialAffiliate={initialAffiliate} />
       </main>
     </>
   );

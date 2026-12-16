@@ -1,9 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isAdminAuthenticated } from "@/lib/admin-auth";
 import {
-  appendRegistration,
+  AFFILIATE_COOKIE_NAME,
+  createAffiliateSessionToken,
+  getAffiliateCookieOptions,
+} from "@/lib/affiliate-auth";
+import {
+  INVITE_COOKIE_NAME,
+  encodeReferralToken,
+} from "@/lib/referral-token";
+import {
   getSheetsConfigStatus,
   listAllSheetData,
+  redeemInviteAndRegister,
+  toPublicAffiliate,
   updateRegistrationCommission,
   updateRegistrationStatus,
   type CommissionStatus,
@@ -38,8 +48,10 @@ export async function GET() {
       supportsStatusUpdate: false,
       supportsAffiliates: false,
       supportsCommission: false,
+      supportsInvites: false,
       registrations: [],
       affiliates: [],
+      invites: [],
     });
   }
 
@@ -52,8 +64,10 @@ export async function GET() {
       supportsStatusUpdate: data.supportsStatusUpdate,
       supportsAffiliates: data.supportsAffiliates,
       supportsCommission: data.supportsCommission,
+      supportsInvites: data.supportsInvites,
       registrations: data.registrations,
-      affiliates: data.affiliates,
+      affiliates: data.affiliates.map(toPublicAffiliate),
+      invites: data.invites,
     });
   } catch (error) {
     const message =
@@ -66,6 +80,7 @@ export async function GET() {
         supportsStatusUpdate: false,
         supportsAffiliates: false,
         supportsCommission: false,
+        supportsInvites: false,
         error: message,
       },
       { status: 500 }
@@ -75,17 +90,19 @@ export async function GET() {
 
 export async function POST(request: NextRequest) {
   let body: {
+    code?: unknown;
     name?: unknown;
     email?: unknown;
     phone?: unknown;
-    affiliateId?: unknown;
+    password?: unknown;
   };
   try {
     body = (await request.json()) as {
+      code?: unknown;
       name?: unknown;
       email?: unknown;
       phone?: unknown;
-      affiliateId?: unknown;
+      password?: unknown;
     };
   } catch {
     return NextResponse.json(
@@ -94,15 +111,25 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const code = typeof body.code === "string" ? body.code.trim() : "";
   const name = typeof body.name === "string" ? body.name.trim() : "";
   const email = typeof body.email === "string" ? body.email.trim() : "";
   const phone = typeof body.phone === "string" ? body.phone.trim() : "";
-  const affiliateId =
-    typeof body.affiliateId === "string" ? body.affiliateId.trim() : "";
+  const password = typeof body.password === "string" ? body.password.trim() : "";
 
-  if (!name || !email || !phone) {
+  if (!code) {
     return NextResponse.json(
-      { error: "Sila lengkapkan Nama, Email, dan No Telefon." },
+      {
+        error:
+          "Pendaftaran hanya dibenarkan menggunakan Link/Kod Khas daripada Admin selepas resit pembayaran disahkan.",
+      },
+      { status: 403 }
+    );
+  }
+
+  if (!name || !email || !phone || !password) {
+    return NextResponse.json(
+      { error: "Sila lengkapkan Nama, Email, No Telefon, dan Kata Laluan." },
       { status: 400 }
     );
   }
@@ -121,6 +148,13 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  if (password.length < 6) {
+    return NextResponse.json(
+      { error: "Kata laluan mestilah sekurang-kurangnya 6 aksara." },
+      { status: 400 }
+    );
+  }
+
   const config = getSheetsConfigStatus();
   if (!config.configured) {
     return NextResponse.json(
@@ -134,28 +168,65 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const result = await appendRegistration({
+    const result = await redeemInviteAndRegister({
+      code,
       name,
       email,
       phone,
-      affiliateId: affiliateId || undefined,
+      password,
     });
-    return NextResponse.json(
+
+    const referralToken = encodeReferralToken(result.ownAffiliateId);
+
+    const response = NextResponse.json(
       {
         saved: true,
         configured: true,
         timestamp: result.timestamp,
-        affiliateId: result.affiliateId,
-        affiliateName: result.affiliateName,
+        ownAffiliateId: result.ownAffiliateId,
+        referralToken,
+        uplineId: result.uplineId,
+        uplineName: result.uplineName,
+        packageName: result.packageName,
+        inviteCode: result.inviteCode,
       },
       { status: 201 }
     );
+
+    // Automatically log the newly registered member into their Affiliate Portal
+    const token = createAffiliateSessionToken(result.ownAffiliateId);
+    response.cookies.set(AFFILIATE_COOKIE_NAME, token, getAffiliateCookieOptions());
+    // Clear one-time invite cookie after use
+    response.cookies.set(INVITE_COOKIE_NAME, "", {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      path: "/",
+      maxAge: 0,
+    });
+
+    return response;
   } catch (error) {
     const message =
-      error instanceof Error ? error.message : "Gagal menyimpan ke Google Sheets.";
+      error instanceof Error ? error.message : "Gagal mendaftar ke Google Sheets.";
+
+    if (message === "APPS_SCRIPT_V5_REQUIRED") {
+      return NextResponse.json(
+        {
+          saved: false,
+          code: "APPS_SCRIPT_V5_REQUIRED",
+          error:
+            "Sistem Google Apps Script perlu dikemas kini ke versi 5 oleh Admin.",
+        },
+        { status: 409 }
+      );
+    }
+
+    const isClientError =
+      message.includes("Kod pendaftaran") || message.includes("tidak sah");
     return NextResponse.json(
       { saved: false, configured: true, error: message },
-      { status: 500 }
+      { status: isClientError ? 400 : 500 }
     );
   }
 }

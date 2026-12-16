@@ -1,8 +1,11 @@
 import crypto from "crypto";
+import { hashAffiliatePassword, normalizePhoneDigits } from "./affiliate-auth";
+import { encodeReferralToken } from "./referral-token";
 
 export type RegistrationStatus = "Pending" | "Verified" | "Rejected";
 export type AffiliateStatus = "Active" | "Inactive";
 export type CommissionStatus = "Unpaid" | "Credited";
+export type InviteStatus = "Unused" | "Used" | "Revoked";
 
 export interface RegistrationRecord {
   rowNumber: number;
@@ -14,6 +17,9 @@ export interface RegistrationRecord {
   affiliateId: string;
   affiliateName: string;
   commissionStatus: CommissionStatus;
+  packageName: string;
+  inviteCode: string;
+  ownAffiliateId: string;
 }
 
 export interface AffiliateRecord {
@@ -24,6 +30,34 @@ export interface AffiliateRecord {
   email: string;
   phone: string;
   status: AffiliateStatus;
+  passwordHash: string;
+  uplineId: string;
+}
+
+export interface PublicAffiliateSummary {
+  rowNumber: number;
+  timestamp: string;
+  affiliateId: string;
+  referralToken: string;
+  name: string;
+  email: string;
+  phone: string;
+  status: AffiliateStatus;
+  hasPassword: boolean;
+  uplineId: string;
+}
+
+export interface InviteRecord {
+  rowNumber: number;
+  timestamp: string;
+  code: string;
+  uplineId: string;
+  uplineName: string;
+  packageName: string;
+  note: string;
+  status: InviteStatus;
+  usedAt: string;
+  usedBy: string;
 }
 
 export interface NewRegistrationInput {
@@ -31,6 +65,11 @@ export interface NewRegistrationInput {
   email: string;
   phone: string;
   affiliateId?: string;
+  affiliateName?: string;
+  status?: RegistrationStatus;
+  packageName?: string;
+  inviteCode?: string;
+  ownAffiliateId?: string;
 }
 
 export interface NewAffiliateInput {
@@ -38,9 +77,32 @@ export interface NewAffiliateInput {
   name: string;
   email?: string;
   phone: string;
+  password?: string;
+  uplineId?: string;
+}
+
+export interface NewInviteInput {
+  uplineId?: string;
+  packageName: string;
+  note?: string;
 }
 
 export type SheetsBackendMode = "apps-script" | "service-account" | "unconfigured";
+
+export function toPublicAffiliate(record: AffiliateRecord): PublicAffiliateSummary {
+  return {
+    rowNumber: record.rowNumber,
+    timestamp: record.timestamp,
+    affiliateId: record.affiliateId,
+    referralToken: encodeReferralToken(record.affiliateId),
+    name: record.name,
+    email: record.email,
+    phone: record.phone,
+    status: record.status,
+    hasPassword: Boolean(record.passwordHash),
+    uplineId: record.uplineId || "DIRECT",
+  };
+}
 
 export function getSheetsConfigStatus(): {
   configured: boolean;
@@ -95,11 +157,46 @@ export function normalizeCommissionStatus(raw: unknown): CommissionStatus {
   return "Unpaid";
 }
 
+export function normalizeInviteStatus(raw: unknown): InviteStatus {
+  const val = String(raw ?? "").trim().toLowerCase();
+  if (val === "used" || val === "digunakan") {
+    return "Used";
+  }
+  if (val === "revoked" || val === "batal" || val === "dibatalkan") {
+    return "Revoked";
+  }
+  return "Unused";
+}
+
 export function sanitizeAffiliateCode(raw: string): string {
   return raw
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9_-]/g, "");
+}
+
+export function sanitizeInviteCode(raw: string): string {
+  return raw
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, "");
+}
+
+function generateInviteCode(existing: InviteRecord[]): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const used = new Set(existing.map((i) => i.code.toUpperCase()));
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const bytes = crypto.randomBytes(6);
+    let suffix = "";
+    for (let i = 0; i < 6; i++) {
+      suffix += alphabet[bytes[i] % alphabet.length];
+    }
+    const candidate = `LN-${suffix}`;
+    if (!used.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `LN-${Date.now().toString(36).toUpperCase().slice(-6)}`;
 }
 
 function formatMalaysiaTimestamp(date = new Date()): string {
@@ -180,11 +277,14 @@ async function getGoogleAccessToken(): Promise<string> {
 function getSheetTabs() {
   const clientsTab = process.env.GOOGLE_SHEET_TAB?.trim() || "Sheet1";
   const affiliatesTab = process.env.GOOGLE_AFFILIATES_TAB?.trim() || "Affiliates";
+  const invitesTab = process.env.GOOGLE_INVITES_TAB?.trim() || "Invites";
   return {
     clientsTab,
-    clientsRange: `${clientsTab}!A:H`,
+    clientsRange: `${clientsTab}!A:K`,
     affiliatesTab,
-    affiliatesRange: `${affiliatesTab}!A:F`,
+    affiliatesRange: `${affiliatesTab}!A:H`,
+    invitesTab,
+    invitesRange: `${invitesTab}!A:I`,
   };
 }
 
@@ -238,6 +338,9 @@ function parseClientRows(values: string[][]): RegistrationRecord[] {
     const affiliateId = String(row[5] ?? "").trim() || "DIRECT";
     const affiliateName = String(row[6] ?? "").trim() || "-";
     const commissionStatus = normalizeCommissionStatus(row[7]);
+    const packageName = String(row[8] ?? "").trim() || "-";
+    const inviteCode = String(row[9] ?? "").trim() || "-";
+    const ownAffiliateId = String(row[10] ?? "").trim() || "-";
 
     if (!name && !email && !phone) continue;
 
@@ -251,6 +354,9 @@ function parseClientRows(values: string[][]): RegistrationRecord[] {
       affiliateId,
       affiliateName,
       commissionStatus,
+      packageName,
+      inviteCode,
+      ownAffiliateId,
     });
   }
 
@@ -281,6 +387,8 @@ function parseAffiliateRows(values: string[][]): AffiliateRecord[] {
     const email = String(row[3] ?? "").trim();
     const phone = String(row[4] ?? "").trim();
     const status = normalizeAffiliateStatus(row[5]);
+    const passwordHash = String(row[6] ?? "").trim();
+    const uplineId = String(row[7] ?? "").trim() || "DIRECT";
 
     if (!affiliateId && !name) continue;
 
@@ -292,6 +400,54 @@ function parseAffiliateRows(values: string[][]): AffiliateRecord[] {
       email,
       phone,
       status,
+      passwordHash,
+      uplineId,
+    });
+  }
+
+  return records.reverse();
+}
+
+function parseInviteRows(values: string[][]): InviteRecord[] {
+  if (!Array.isArray(values) || values.length === 0) {
+    return [];
+  }
+
+  const firstRow = values[0].map((cell) => String(cell ?? "").trim().toLowerCase());
+  const hasHeader =
+    firstRow[0]?.includes("tarikh") ||
+    firstRow[0]?.includes("timestamp") ||
+    firstRow[1]?.includes("kod") ||
+    firstRow[1]?.includes("code");
+
+  const startIndex = hasHeader ? 1 : 0;
+  const records: InviteRecord[] = [];
+
+  for (let i = startIndex; i < values.length; i++) {
+    const row = values[i] ?? [];
+    const timestamp = String(row[0] ?? "").trim();
+    const code = String(row[1] ?? "").trim().toUpperCase();
+    const uplineId = String(row[2] ?? "").trim() || "DIRECT";
+    const uplineName = String(row[3] ?? "").trim() || "Direct HQ";
+    const packageName = String(row[4] ?? "").trim() || "-";
+    const note = String(row[5] ?? "").trim();
+    const status = normalizeInviteStatus(row[6]);
+    const usedAt = String(row[7] ?? "").trim();
+    const usedBy = String(row[8] ?? "").trim();
+
+    if (!code) continue;
+
+    records.push({
+      rowNumber: i + 1,
+      timestamp,
+      code,
+      uplineId,
+      uplineName,
+      packageName,
+      note,
+      status,
+      usedAt,
+      usedBy,
     });
   }
 
@@ -303,8 +459,10 @@ interface AppsScriptGetPayload {
   supportsStatusUpdate?: boolean;
   supportsAffiliates?: boolean;
   supportsCommission?: boolean;
+  supportsInvites?: boolean;
   rows?: string[][];
   affiliateRows?: string[][];
+  inviteRows?: string[][];
   registrations?: RegistrationRecord[];
   error?: string;
 }
@@ -328,10 +486,12 @@ async function fetchAppsScriptGet(): Promise<AppsScriptGetPayload> {
   return data;
 }
 
-async function ensureServiceAccountAffiliatesSheet(
+async function ensureServiceAccountSheetTab(
   accessToken: string,
   sheetId: string,
-  affiliatesTab: string
+  tabName: string,
+  headers: string[],
+  headerRange: string
 ): Promise<void> {
   const metaUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
     sheetId
@@ -346,9 +506,7 @@ async function ensureServiceAccountAffiliatesSheet(
   const meta = (await metaRes.json()) as {
     sheets?: Array<{ properties?: { title?: string } }>;
   };
-  const exists = meta.sheets?.some(
-    (s) => s.properties?.title === affiliatesTab
-  );
+  const exists = meta.sheets?.some((s) => s.properties?.title === tabName);
 
   if (exists) return;
 
@@ -363,7 +521,7 @@ async function ensureServiceAccountAffiliatesSheet(
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        requests: [{ addSheet: { properties: { title: affiliatesTab } } }],
+        requests: [{ addSheet: { properties: { title: tabName } } }],
       }),
       cache: "no-store",
     }
@@ -372,16 +530,14 @@ async function ensureServiceAccountAffiliatesSheet(
   await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
       sheetId
-    )}/values/${encodeURIComponent(`${affiliatesTab}!A1:F1`)}?valueInputOption=USER_ENTERED`,
+    )}/values/${encodeURIComponent(`${tabName}!${headerRange}`)}?valueInputOption=USER_ENTERED`,
     {
       method: "PUT",
       headers: {
         Authorization: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        values: [["Tarikh & Masa", "Affiliate ID", "Nama", "Email", "No Telefon", "Status"]],
-      }),
+      body: JSON.stringify({ values: [headers] }),
       cache: "no-store",
     }
   );
@@ -390,9 +546,11 @@ async function ensureServiceAccountAffiliatesSheet(
 export async function listAllSheetData(): Promise<{
   registrations: RegistrationRecord[];
   affiliates: AffiliateRecord[];
+  invites: InviteRecord[];
   supportsStatusUpdate: boolean;
   supportsAffiliates: boolean;
   supportsCommission: boolean;
+  supportsInvites: boolean;
 }> {
   const config = getSheetsConfigStatus();
   if (!config.configured) {
@@ -410,6 +568,9 @@ export async function listAllSheetData(): Promise<{
     const supportsCommission = Boolean(
       data.supportsCommission || (typeof data.version === "number" && data.version >= 4)
     );
+    const supportsInvites = Boolean(
+      data.supportsInvites || (typeof data.version === "number" && data.version >= 5)
+    );
 
     const registrations = Array.isArray(data.registrations)
       ? data.registrations
@@ -419,24 +580,36 @@ export async function listAllSheetData(): Promise<{
             affiliateId: item.affiliateId || "DIRECT",
             affiliateName: item.affiliateName || "-",
             commissionStatus: normalizeCommissionStatus(item.commissionStatus),
+            packageName: item.packageName || "-",
+            inviteCode: item.inviteCode || "-",
+            ownAffiliateId: item.ownAffiliateId || "-",
           }))
           .reverse()
       : parseClientRows(data.rows ?? []);
 
     const affiliates = parseAffiliateRows(data.affiliateRows ?? []);
+    const invites = parseInviteRows(data.inviteRows ?? []);
 
     return {
       registrations,
       affiliates,
+      invites,
       supportsStatusUpdate,
       supportsAffiliates,
       supportsCommission,
+      supportsInvites,
     };
   }
 
   const accessToken = await getGoogleAccessToken();
   const sheetId = process.env.GOOGLE_SHEET_ID!.trim();
-  const { clientsRange, affiliatesTab, affiliatesRange } = getSheetTabs();
+  const {
+    clientsRange,
+    affiliatesTab,
+    affiliatesRange,
+    invitesTab,
+    invitesRange,
+  } = getSheetTabs();
 
   const clientsRes = await fetch(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
@@ -470,23 +643,66 @@ export async function listAllSheetData(): Promise<{
     const affData = (await affRes.json()) as { values?: string[][] };
     affiliateValues = affData.values ?? [];
   } else if (affRes.status === 400) {
-    await ensureServiceAccountAffiliatesSheet(accessToken, sheetId, affiliatesTab);
+    await ensureServiceAccountSheetTab(
+      accessToken,
+      sheetId,
+      affiliatesTab,
+      [
+        "Tarikh & Masa",
+        "Affiliate ID",
+        "Nama",
+        "Email",
+        "No Telefon",
+        "Status",
+        "Password Hash",
+        "Upline ID",
+      ],
+      "A1:H1"
+    );
+  }
+
+  let inviteValues: string[][] = [];
+  const invRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      sheetId
+    )}/values/${encodeURIComponent(invitesRange)}`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      cache: "no-store",
+    }
+  );
+
+  if (invRes.ok) {
+    const invData = (await invRes.json()) as { values?: string[][] };
+    inviteValues = invData.values ?? [];
+  } else if (invRes.status === 400) {
+    await ensureServiceAccountSheetTab(
+      accessToken,
+      sheetId,
+      invitesTab,
+      [
+        "Tarikh & Masa",
+        "Kod Jemputan",
+        "Upline ID",
+        "Nama Upline",
+        "Pakej",
+        "Nota",
+        "Status",
+        "Digunakan Pada",
+        "Digunakan Oleh",
+      ],
+      "A1:I1"
+    );
   }
 
   return {
     registrations: parseClientRows(clientsData.values ?? []),
     affiliates: parseAffiliateRows(affiliateValues),
+    invites: parseInviteRows(inviteValues),
     supportsStatusUpdate: true,
     supportsAffiliates: true,
     supportsCommission: true,
-  };
-}
-
-export async function listRegistrations() {
-  const data = await listAllSheetData();
-  return {
-    registrations: data.registrations,
-    supportsStatusUpdate: data.supportsStatusUpdate,
+    supportsInvites: true,
   };
 }
 
@@ -506,6 +722,55 @@ export async function findActiveAffiliateById(
   return match ?? null;
 }
 
+export async function findAffiliateByIdentifier(
+  identifier: string
+): Promise<AffiliateRecord | null> {
+  const trimmed = identifier.trim();
+  if (!trimmed) return null;
+
+  const config = getSheetsConfigStatus();
+  if (!config.configured) return null;
+
+  const { affiliates } = await listAllSheetData();
+  const code = sanitizeAffiliateCode(trimmed);
+  const lowerEmail = trimmed.toLowerCase();
+  const phoneDigits = normalizePhoneDigits(trimmed);
+
+  const byId = affiliates.find(
+    (item) => item.affiliateId.toUpperCase() === code
+  );
+  if (byId) return byId;
+
+  if (lowerEmail.includes("@")) {
+    const byEmail = affiliates.find(
+      (item) => item.email.trim().toLowerCase() === lowerEmail
+    );
+    if (byEmail) return byEmail;
+  }
+
+  if (phoneDigits.length >= 9) {
+    const byPhone = affiliates.find(
+      (item) => normalizePhoneDigits(item.phone) === phoneDigits
+    );
+    if (byPhone) return byPhone;
+  }
+
+  return null;
+}
+
+export async function findInviteByCode(
+  rawCode: string
+): Promise<InviteRecord | null> {
+  const code = sanitizeInviteCode(rawCode);
+  if (!code) return null;
+
+  const config = getSheetsConfigStatus();
+  if (!config.configured) return null;
+
+  const { invites } = await listAllSheetData();
+  return invites.find((item) => item.code.toUpperCase() === code) ?? null;
+}
+
 function generateNextAffiliateId(existing: AffiliateRecord[]): string {
   const used = new Set(existing.map((a) => a.affiliateId.toUpperCase()));
   let counter = existing.length + 1;
@@ -520,7 +785,7 @@ function generateNextAffiliateId(existing: AffiliateRecord[]): string {
 
 export async function createAffiliate(
   input: NewAffiliateInput
-): Promise<AffiliateRecord> {
+): Promise<{ affiliate: AffiliateRecord; initialPassword: string }> {
   const config = getSheetsConfigStatus();
   if (!config.configured) {
     throw new Error("GOOGLE_SHEETS_NOT_CONFIGURED");
@@ -549,6 +814,10 @@ export async function createAffiliate(
   const email = (input.email ?? "").trim();
   const phone = input.phone.trim();
   const status: AffiliateStatus = "Active";
+  const initialPassword =
+    input.password?.trim() || normalizePhoneDigits(phone) || affiliateId;
+  const passwordHash = hashAffiliatePassword(initialPassword);
+  const uplineId = input.uplineId?.trim().toUpperCase() || "DIRECT";
 
   if (config.mode === "apps-script") {
     const res = await fetch(process.env.GOOGLE_APPS_SCRIPT_URL!.trim(), {
@@ -563,6 +832,8 @@ export async function createAffiliate(
         email,
         phone,
         status,
+        passwordHash,
+        uplineId,
       }),
       cache: "no-store",
     });
@@ -578,20 +849,40 @@ export async function createAffiliate(
     if (!data.addedAffiliate) throw new Error("APPS_SCRIPT_V3_REQUIRED");
 
     return {
-      rowNumber: data.rowNumber ?? affiliates.length + 2,
-      timestamp,
-      affiliateId,
-      name,
-      email,
-      phone,
-      status,
+      affiliate: {
+        rowNumber: data.rowNumber ?? affiliates.length + 2,
+        timestamp,
+        affiliateId,
+        name,
+        email,
+        phone,
+        status,
+        passwordHash,
+        uplineId,
+      },
+      initialPassword,
     };
   }
 
   const accessToken = await getGoogleAccessToken();
   const sheetId = process.env.GOOGLE_SHEET_ID!.trim();
   const { affiliatesTab, affiliatesRange } = getSheetTabs();
-  await ensureServiceAccountAffiliatesSheet(accessToken, sheetId, affiliatesTab);
+  await ensureServiceAccountSheetTab(
+    accessToken,
+    sheetId,
+    affiliatesTab,
+    [
+      "Tarikh & Masa",
+      "Affiliate ID",
+      "Nama",
+      "Email",
+      "No Telefon",
+      "Status",
+      "Password Hash",
+      "Upline ID",
+    ],
+    "A1:H1"
+  );
 
   const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
     sheetId
@@ -604,7 +895,7 @@ export async function createAffiliate(
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      values: [[timestamp, affiliateId, name, email, phone, status]],
+      values: [[timestamp, affiliateId, name, email, phone, status, passwordHash, uplineId]],
     }),
     cache: "no-store",
   });
@@ -615,13 +906,18 @@ export async function createAffiliate(
   }
 
   return {
-    rowNumber: affiliates.length + 2,
-    timestamp,
-    affiliateId,
-    name,
-    email,
-    phone,
-    status,
+    affiliate: {
+      rowNumber: affiliates.length + 2,
+      timestamp,
+      affiliateId,
+      name,
+      email,
+      phone,
+      status,
+      passwordHash,
+      uplineId,
+    },
+    initialPassword,
   };
 }
 
@@ -696,6 +992,277 @@ export async function updateAffiliateStatus(
   }
 }
 
+export async function updateAffiliatePassword(
+  rowNumber: number,
+  newPassword: string
+): Promise<void> {
+  const config = getSheetsConfigStatus();
+  if (!config.configured) {
+    throw new Error("GOOGLE_SHEETS_NOT_CONFIGURED");
+  }
+
+  if (!Number.isInteger(rowNumber) || rowNumber < 2) {
+    throw new Error("Nombor baris affiliate tidak sah.");
+  }
+
+  const passwordHash = hashAffiliatePassword(newPassword.trim());
+
+  if (config.mode === "apps-script") {
+    const current = await fetchAppsScriptGet();
+    const supportsInvites = Boolean(
+      current.supportsInvites || (typeof current.version === "number" && current.version >= 5)
+    );
+    if (!supportsInvites) {
+      throw new Error("APPS_SCRIPT_V5_REQUIRED");
+    }
+
+    const res = await fetch(process.env.GOOGLE_APPS_SCRIPT_URL!.trim(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        secret: process.env.GOOGLE_APPS_SCRIPT_SECRET?.trim() || undefined,
+        action: "updateAffiliatePassword",
+        rowNumber,
+        passwordHash,
+      }),
+      cache: "no-store",
+    });
+
+    const data = await parseAppsScriptResponse<{
+      ok?: boolean;
+      updatedAffiliatePassword?: boolean;
+      error?: string;
+    }>(res, "POST");
+    if (data.error) throw new Error(data.error);
+    if (!data.updatedAffiliatePassword) throw new Error("APPS_SCRIPT_V5_REQUIRED");
+    return;
+  }
+
+  const accessToken = await getGoogleAccessToken();
+  const sheetId = process.env.GOOGLE_SHEET_ID!.trim();
+  const { affiliatesTab } = getSheetTabs();
+  const targetRange = `${affiliatesTab}!G${rowNumber}`;
+
+  const res = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      sheetId
+    )}/values/${encodeURIComponent(targetRange)}?valueInputOption=USER_ENTERED`,
+    {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ values: [[passwordHash]] }),
+      cache: "no-store",
+    }
+  );
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Google Sheets password update error (${res.status}): ${errText}`);
+  }
+}
+
+export async function createInvite(input: NewInviteInput): Promise<InviteRecord> {
+  const config = getSheetsConfigStatus();
+  if (!config.configured) {
+    throw new Error("GOOGLE_SHEETS_NOT_CONFIGURED");
+  }
+
+  const { affiliates, invites, supportsInvites } = await listAllSheetData();
+  if (config.mode === "apps-script" && !supportsInvites) {
+    throw new Error("APPS_SCRIPT_V5_REQUIRED");
+  }
+
+  let uplineId = "DIRECT";
+  let uplineName = "Direct HQ";
+
+  const requestedUpline = input.uplineId?.trim().toUpperCase();
+  if (requestedUpline && requestedUpline !== "DIRECT") {
+    const matched = affiliates.find(
+      (a) => a.affiliateId.toUpperCase() === requestedUpline
+    );
+    if (!matched) {
+      throw new Error(`Affiliate Upline "${requestedUpline}" tidak dijumpai.`);
+    }
+    if (matched.status !== "Active") {
+      throw new Error(`Affiliate "${matched.name}" tidak aktif.`);
+    }
+    uplineId = matched.affiliateId;
+    uplineName = matched.name;
+  }
+
+  const timestamp = formatMalaysiaTimestamp();
+  const code = generateInviteCode(invites);
+  const packageName = input.packageName.trim();
+  const note = (input.note ?? "").trim();
+  const status: InviteStatus = "Unused";
+
+  if (config.mode === "apps-script") {
+    const res = await fetch(process.env.GOOGLE_APPS_SCRIPT_URL!.trim(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        secret: process.env.GOOGLE_APPS_SCRIPT_SECRET?.trim() || undefined,
+        action: "createInvite",
+        timestamp,
+        code,
+        uplineId,
+        uplineName,
+        packageName,
+        note,
+        status,
+      }),
+      cache: "no-store",
+    });
+
+    const data = await parseAppsScriptResponse<{
+      ok?: boolean;
+      createdInvite?: boolean;
+      rowNumber?: number;
+      error?: string;
+    }>(res, "POST");
+
+    if (data.error) throw new Error(data.error);
+    if (!data.createdInvite) throw new Error("APPS_SCRIPT_V5_REQUIRED");
+
+    return {
+      rowNumber: data.rowNumber ?? invites.length + 2,
+      timestamp,
+      code,
+      uplineId,
+      uplineName,
+      packageName,
+      note,
+      status,
+      usedAt: "",
+      usedBy: "",
+    };
+  }
+
+  const accessToken = await getGoogleAccessToken();
+  const sheetId = process.env.GOOGLE_SHEET_ID!.trim();
+  const { invitesTab, invitesRange } = getSheetTabs();
+  await ensureServiceAccountSheetTab(
+    accessToken,
+    sheetId,
+    invitesTab,
+    [
+      "Tarikh & Masa",
+      "Kod Jemputan",
+      "Upline ID",
+      "Nama Upline",
+      "Pakej",
+      "Nota",
+      "Status",
+      "Digunakan Pada",
+      "Digunakan Oleh",
+    ],
+    "A1:I1"
+  );
+
+  const apiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    sheetId
+  )}/values/${encodeURIComponent(invitesRange)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
+
+  const res = await fetch(apiUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      values: [[timestamp, code, uplineId, uplineName, packageName, note, status, "", ""]],
+    }),
+    cache: "no-store",
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Google Sheets create invite error (${res.status}): ${errText}`);
+  }
+
+  return {
+    rowNumber: invites.length + 2,
+    timestamp,
+    code,
+    uplineId,
+    uplineName,
+    packageName,
+    note,
+    status,
+    usedAt: "",
+    usedBy: "",
+  };
+}
+
+export async function updateInviteRecord(
+  rowNumber: number,
+  updates: { status: InviteStatus; usedAt?: string; usedBy?: string }
+): Promise<void> {
+  const config = getSheetsConfigStatus();
+  if (!config.configured) {
+    throw new Error("GOOGLE_SHEETS_NOT_CONFIGURED");
+  }
+
+  if (!Number.isInteger(rowNumber) || rowNumber < 2) {
+    throw new Error("Nombor baris jemputan tidak sah.");
+  }
+
+  if (config.mode === "apps-script") {
+    const res = await fetch(process.env.GOOGLE_APPS_SCRIPT_URL!.trim(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        secret: process.env.GOOGLE_APPS_SCRIPT_SECRET?.trim() || undefined,
+        action: "updateInvite",
+        rowNumber,
+        status: updates.status,
+        usedAt: updates.usedAt,
+        usedBy: updates.usedBy,
+      }),
+      cache: "no-store",
+    });
+
+    const data = await parseAppsScriptResponse<{
+      ok?: boolean;
+      updatedInvite?: boolean;
+      error?: string;
+    }>(res, "POST");
+    if (data.error) throw new Error(data.error);
+    if (!data.updatedInvite) throw new Error("APPS_SCRIPT_V5_REQUIRED");
+    return;
+  }
+
+  const accessToken = await getGoogleAccessToken();
+  const sheetId = process.env.GOOGLE_SHEET_ID!.trim();
+  const { invitesTab } = getSheetTabs();
+  const targetRange = `${invitesTab}!G${rowNumber}:I${rowNumber}`;
+
+  const res = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      sheetId
+    )}/values/${encodeURIComponent(targetRange)}?valueInputOption=USER_ENTERED`,
+    {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        values: [[updates.status, updates.usedAt ?? "", updates.usedBy ?? ""]],
+      }),
+      cache: "no-store",
+    }
+  );
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Google Sheets invite update error (${res.status}): ${errText}`);
+  }
+}
+
 export async function appendRegistration(
   input: NewRegistrationInput
 ): Promise<{
@@ -708,10 +1275,10 @@ export async function appendRegistration(
     throw new Error("GOOGLE_SHEETS_NOT_CONFIGURED");
   }
 
-  let resolvedAffiliateId = "DIRECT";
-  let resolvedAffiliateName = "-";
+  let resolvedAffiliateId = input.affiliateId?.trim() || "DIRECT";
+  let resolvedAffiliateName = input.affiliateName?.trim() || "-";
 
-  if (input.affiliateId) {
+  if (input.affiliateId && !input.affiliateName && input.affiliateId !== "DIRECT") {
     const matched = await findActiveAffiliateById(input.affiliateId).catch(() => null);
     if (matched) {
       resolvedAffiliateId = matched.affiliateId;
@@ -725,15 +1292,23 @@ export async function appendRegistration(
   }
 
   const timestamp = formatMalaysiaTimestamp();
+  const status: RegistrationStatus = input.status ?? "Verified";
+  const packageName = input.packageName?.trim() || "-";
+  const inviteCode = input.inviteCode?.trim() || "-";
+  const ownAffiliateId = input.ownAffiliateId?.trim() || "-";
+
   const row = [
     timestamp,
     input.name.trim(),
     input.email.trim(),
     input.phone.trim(),
-    "Pending",
+    status,
     resolvedAffiliateId,
     resolvedAffiliateName,
     "Unpaid",
+    packageName,
+    inviteCode,
+    ownAffiliateId,
   ];
 
   if (config.mode === "apps-script") {
@@ -746,10 +1321,13 @@ export async function appendRegistration(
         name: input.name.trim(),
         email: input.email.trim(),
         phone: input.phone.trim(),
-        status: "Pending",
+        status,
         affiliateId: resolvedAffiliateId,
         affiliateName: resolvedAffiliateName,
         commissionStatus: "Unpaid",
+        packageName,
+        inviteCode,
+        ownAffiliateId,
       }),
       cache: "no-store",
     });
@@ -792,6 +1370,87 @@ export async function appendRegistration(
     timestamp,
     affiliateId: resolvedAffiliateId,
     affiliateName: resolvedAffiliateName,
+  };
+}
+
+/**
+ * Redeem a one-time invite code, auto-create the registrant's own Affiliate ID + login,
+ * and record their verified client registration under the upline.
+ */
+export async function redeemInviteAndRegister(input: {
+  code: string;
+  name: string;
+  email: string;
+  phone: string;
+  password: string;
+}): Promise<{
+  timestamp: string;
+  ownAffiliateId: string;
+  uplineId: string;
+  uplineName: string;
+  packageName: string;
+  inviteCode: string;
+}> {
+  const cleanCode = sanitizeInviteCode(input.code);
+  if (!cleanCode) {
+    throw new Error("Kod pendaftaran tidak sah.");
+  }
+
+  const { invites, supportsInvites } = await listAllSheetData();
+  const config = getSheetsConfigStatus();
+  if (config.mode === "apps-script" && !supportsInvites) {
+    throw new Error("APPS_SCRIPT_V5_REQUIRED");
+  }
+
+  const invite = invites.find((item) => item.code.toUpperCase() === cleanCode);
+  if (!invite) {
+    throw new Error("Kod pendaftaran tidak dijumpai. Sila semak semula link daripada Admin/Affiliate.");
+  }
+  if (invite.status === "Used") {
+    throw new Error("Kod pendaftaran ini telah digunakan sebelum ini (sekali guna sahaja).");
+  }
+  if (invite.status === "Revoked") {
+    throw new Error("Kod pendaftaran ini telah dibatalkan oleh Admin.");
+  }
+
+  // 1. Create the new member's own Affiliate account (so they immediately get their referral link & portal login)
+  const { affiliate: newAffiliate } = await createAffiliate({
+    name: input.name,
+    email: input.email,
+    phone: input.phone,
+    password: input.password,
+    uplineId: invite.uplineId,
+  });
+
+  const usedAt = formatMalaysiaTimestamp();
+
+  // 2. Mark the one-time invite code as Used
+  await updateInviteRecord(invite.rowNumber, {
+    status: "Used",
+    usedAt,
+    usedBy: `${input.name.trim()} (${newAffiliate.affiliateId})`,
+  });
+
+  // 3. Record the verified client registration under the upline
+  const regResult = await appendRegistration({
+    name: input.name,
+    email: input.email,
+    phone: input.phone,
+    affiliateId: invite.uplineId,
+    affiliateName: invite.uplineName,
+    status: "Verified",
+    packageName: invite.packageName,
+    inviteCode: invite.code,
+    ownAffiliateId: newAffiliate.affiliateId,
+  });
+
+  return {
+    timestamp: regResult.timestamp,
+    ownAffiliateId: newAffiliate.affiliateId,
+    uplineId: invite.uplineId,
+    uplineName: invite.uplineName,
+    packageName: invite.packageName,
+    inviteCode: invite.code,
   };
 }
 

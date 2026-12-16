@@ -4,7 +4,7 @@ import {
   createAdminSessionToken,
   getAdminCookieOptions,
   isAdminPasswordConfigured,
-  verifyAdminPassword,
+  verifyAdminCredentials,
 } from "@/lib/admin-auth";
 
 export async function POST(request: NextRequest) {
@@ -12,15 +12,15 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         error:
-          "ADMIN_PASSWORD belum ditetapkan. Sila tambah ADMIN_PASSWORD dalam .env.local atau Vercel Environment Variables.",
+          "ADMIN_PASSWORD belum ditetapkan. Sila tambah ADMIN_PASSWORD (dan FINANCE_PASSWORD jika perlu) dalam .env atau Vercel Environment Variables.",
       },
       { status: 503 }
     );
   }
 
-  let body: { password?: unknown };
+  let body: { email?: unknown; password?: unknown };
   try {
-    body = (await request.json()) as { password?: unknown };
+    body = (await request.json()) as { email?: unknown; password?: unknown };
   } catch {
     return NextResponse.json(
       { error: "Format permintaan tidak sah." },
@@ -28,16 +28,29 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  const email = typeof body.email === "string" ? body.email.trim() : "";
   const password = typeof body.password === "string" ? body.password : "";
-  if (!password || !verifyAdminPassword(password)) {
+
+  if (!email || !password) {
     return NextResponse.json(
-      { error: "Kata laluan admin tidak tepat." },
+      { error: "Sila masukkan Email dan Kata Laluan." },
+      { status: 400 }
+    );
+  }
+
+  const session = verifyAdminCredentials(email, password);
+  if (!session) {
+    return NextResponse.json(
+      { error: "Email atau kata laluan tidak tepat." },
       { status: 401 }
     );
   }
 
-  const token = createAdminSessionToken();
-  const response = NextResponse.json({ authenticated: true });
+  const token = createAdminSessionToken(session);
+  const response = NextResponse.json({
+    authenticated: true,
+    session,
+  });
   response.cookies.set(ADMIN_COOKIE_NAME, token, getAdminCookieOptions());
   return response;
 }
